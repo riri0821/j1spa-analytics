@@ -9,6 +9,8 @@
  * Checked by web/scripts/ledger.check.mjs (`npm run check:ledger`).
  */
 
+import { isValidDate } from "./grossNetRange.js";
+
 // The Philippines is UTC+8 all year (no DST since 1978), so a calendar date
 // from the filter inputs becomes an instant by pinning that offset. Letting
 // the server's own timezone decide (UTC on Vercel) would shift every day
@@ -49,10 +51,14 @@ export function formatManilaDate(ts) {
   return MANILA_DATE.format(new Date(ts));
 }
 
-// Only YYYY-MM-DD is accepted; anything else (a truncated or hand-edited
-// query string) is treated as "no filter" rather than as a broken range.
+// Only a real YYYY-MM-DD calendar date is accepted; anything else (a
+// truncated or hand-edited query string, or a date that looks right but
+// cannot exist - 2026-13-01, 2026-02-30) is treated as "no filter" rather
+// than as a broken range. The shape test alone used to let an impossible
+// date through to manilaDayStart(), where formatManilaDate() threw a
+// RangeError on the Invalid Date and the whole page 500'd.
 export function parseDateParam(value) {
-  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : null;
+  return isValidDate(value) ? value : null;
 }
 
 function saleIdFrom(reference, prefix) {

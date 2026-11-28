@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import { useEffect, useState, useCallback, useRef } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { theme, CATEGORICAL } from "../dashboard/theme";
 import PaginationControls from "@/components/PaginationControls";
@@ -37,6 +37,18 @@ const emptyForm = {
   is_active: true,
 };
 
+// A platform or proxy error page arrives as HTML, so res.json() throws on it
+// and the handler gave up before it could show anything - the form just sat
+// there. Reading the body through here returns null instead, so each caller
+// falls back to the message it already had.
+async function readJson(res) {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export default function ProductsScreen() {
   const supabase = createClient();
   const [products, setProducts] = useState([]);
@@ -55,6 +67,11 @@ export default function ProductsScreen() {
   // bug this replaces was a total that looked perfectly plausible.
   const [truncated, setTruncated] = useState(false);
   const [form, setForm] = useState(null); // null = form closed
+  // A second submit while the first is still in flight used to create the
+  // product and then report the SKU it had just created as a duplicate. A
+  // ref rather than state, so the guard is already up on the synchronous
+  // path of the second click instead of waiting for a re-render.
+  const saving = useRef(false);
 
   const loadProducts = useCallback(
     async (term, category) => {
@@ -148,20 +165,26 @@ export default function ProductsScreen() {
 
   async function handleSave(e) {
     e.preventDefault();
+    if (saving.current) return;
+    saving.current = true;
     setError("");
-    const res = await fetch("/api/products/save", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(form),
-    });
-    const body = await res.json();
-    if (!res.ok) {
-      setError(body.error || "Save failed.");
-      return;
+    try {
+      const res = await fetch("/api/products/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(form),
+      });
+      const body = await readJson(res);
+      if (!res.ok) {
+        setError(body?.error || "Save failed.");
+        return;
+      }
+      setForm(null);
+      setNotice(form.product_id ? "Product updated." : "Product created.");
+      loadProducts(search, categoryFilter);
+    } finally {
+      saving.current = false;
     }
-    setForm(null);
-    setNotice(form.product_id ? "Product updated." : "Product created.");
-    loadProducts(search, categoryFilter);
   }
 
   async function handleDelete(product_id) {
@@ -172,12 +195,12 @@ export default function ProductsScreen() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ product_id }),
     });
-    const body = await res.json();
+    const body = await readJson(res);
     if (!res.ok) {
-      setError(body.error || "Delete failed.");
+      setError(body?.error || "Delete failed.");
       return;
     }
-    setNotice(body.message);
+    setNotice(body?.message || "");
     loadProducts(search, categoryFilter);
   }
 

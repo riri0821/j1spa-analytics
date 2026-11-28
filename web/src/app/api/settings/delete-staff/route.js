@@ -27,23 +27,45 @@ export async function POST(request) {
     return NextResponse.json({ error: "Only staff accounts can be deleted." }, { status: 400 });
   }
 
-  // Reassign their sale/stock-movement history to null (read as "Former
-  // staff" in the UI) before deleting - deleting the auth user would
+  // Reassign their sale/service/stock-movement history to null (read as
+  // "Former staff" in the UI) before deleting - deleting the auth user would
   // otherwise fail on the foreign key, and silently orphaning history
   // without accounting for it would falsify past reports.
-  const { count: saleCount } = await admin
-    .from("sales")
-    .update({ user_id: null })
-    .eq("user_id", id)
-    .select("*", { count: "exact", head: true });
-  const { count: moveCount } = await admin
-    .from("stock_movements")
-    .update({ user_id: null })
-    .eq("user_id", id)
-    .select("*", { count: "exact", head: true });
+  //
+  // services.user_id references profiles(id) with no ON DELETE action (see
+  // sql/migrations/013_add_services.sql), exactly like the other two, so it
+  // has to be cleared here as well. It was missed, which made deleting any
+  // staff member who had recorded a service fail on that foreign key - after
+  // their sales and stock movements had already been handed to "Former
+  // staff", so the account survived with its history detached from it.
+  //
+  // Each update is checked before the next one runs: there is no transaction
+  // across these calls, so stopping at the first failure is what keeps the
+  // damage to the tables already done rather than adding to it.
+  const tables = [
+    ["sales", "sales"],
+    ["services", "services"],
+    ["stock_movements", "stock movements"],
+  ];
+
+  let reassigned = 0;
+  for (const [table, label] of tables) {
+    const { count, error: updateError } = await admin
+      .from(table)
+      .update({ user_id: null })
+      .eq("user_id", id)
+      .select("*", { count: "exact", head: true });
+    if (updateError) {
+      return NextResponse.json(
+        { error: `Could not reassign this account's ${label}: ${updateError.message}` },
+        { status: 400 }
+      );
+    }
+    reassigned += count ?? 0;
+  }
 
   const { error: deleteError } = await admin.auth.admin.deleteUser(id);
   if (deleteError) return NextResponse.json({ error: deleteError.message }, { status: 400 });
 
-  return NextResponse.json({ ok: true, reassigned: (saleCount ?? 0) + (moveCount ?? 0) });
+  return NextResponse.json({ ok: true, reassigned });
 }

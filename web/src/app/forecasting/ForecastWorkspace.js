@@ -53,7 +53,14 @@ export default function ForecastWorkspace({ products, initialSku = "" }) {
 
     const params = new URLSearchParams({ horizon: String(days), models });
     const promise = fetch(`/api/forecast/${encodeURIComponent(sku)}?${params}`)
-      .then(async (res) => ({ ok: res.ok, body: await res.json() }))
+      .then(async (res) => {
+        const outcome = { ok: res.ok, body: await res.json() };
+        // Only a success earns the TTL. A cached failure - and the usual one
+        // is the Render service still cold-booting - made "Run comparison"
+        // replay the same error for the next minute instead of retrying.
+        if (!outcome.ok) cache.delete(key);
+        return outcome;
+      })
       .catch((err) => {
         cache.delete(key); // don't cache a network failure
         throw err;

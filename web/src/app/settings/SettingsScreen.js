@@ -110,6 +110,19 @@ function ChangePasswordCard({ currentEmail }) {
   );
 }
 
+// A platform or proxy error page arrives as HTML, so res.json() throws on it
+// and every line after the call - including the one that clears the busy
+// flag - was skipped, leaving the button disabled with nothing said. Reading
+// the body through here returns null instead, so each caller falls back to
+// the message it already had.
+async function readJson(res) {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 function StaffCard({ currentUserId, users }) {
   const router = useRouter();
   const [showAdd, setShowAdd] = useState(false);
@@ -129,9 +142,9 @@ function StaffCard({ currentUserId, users }) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ email, name, password }),
     });
-    const body = await res.json();
+    const body = await readJson(res);
     setBusyAdd(false);
-    if (!res.ok) return setError(body.error || "Failed to add staff.");
+    if (!res.ok) return setError(body?.error || "Failed to add staff.");
     setEmail("");
     setName("");
     setPassword("");
@@ -147,9 +160,9 @@ function StaffCard({ currentUserId, users }) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id }),
     });
-    const body = await res.json();
+    const body = await readJson(res);
     setBusyId(null);
-    if (!res.ok) return setError(body.error || "Failed to update user.");
+    if (!res.ok) return setError(body?.error || "Failed to update user.");
     router.refresh();
   }
 
@@ -163,9 +176,9 @@ function StaffCard({ currentUserId, users }) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id }),
     });
-    const body = await res.json();
+    const body = await readJson(res);
     setBusyId(null);
-    if (!res.ok) return setError(body.error || "Failed to delete user.");
+    if (!res.ok) return setError(body?.error || "Failed to delete user.");
     router.refresh();
   }
 

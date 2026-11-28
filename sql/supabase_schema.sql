@@ -436,21 +436,27 @@ create policy "products_write" on products for all
   using ((select current_user_role()) = 'owner')
   with check ((select current_user_role()) = 'owner');
 
--- sales / sale_items: any signed-in user can read and insert (both roles
--- record sales); only owners can update or delete (e.g. voiding a sale).
+-- sales / sale_items: any signed-in user can read (both roles work the Sales
+-- Tracker); only owners can update or delete (e.g. voiding a sale). Neither
+-- role inserts directly - there is no INSERT policy, because the only
+-- legitimate writers are the security-definer functions confirm_sale (012)
+-- and edit_sale (035), which run as their owner and so never consult a
+-- policy or a table privilege. Every rule a sale has to obey - enough stock
+-- on hand, user_id being the caller, the timestamp being now, the cost
+-- captured from the product at the time - lives inside those functions, so
+-- a direct insert skipped all of it: a staff account could add a sale_items
+-- line for 500 units and then undo_sale it, and undo_sale would hand back
+-- 500 units that were never taken out. See
+-- sql/migrations/040_close_direct_sales_inserts.sql, and 040_rollback.sql.
 -- stock_movements is read by both roles but inserted only by the owner -
 -- staff sales reach it through security-definer functions instead.
 create policy "sales_select" on sales for select
   using ((select auth.role()) = 'authenticated');
-create policy "sales_insert" on sales for insert
-  with check ((select auth.role()) = 'authenticated');
 create policy "sales_owner_write" on sales for update
   using ((select current_user_role()) = 'owner');
 
 create policy "sale_items_select" on sale_items for select
   using ((select auth.role()) = 'authenticated');
-create policy "sale_items_insert" on sale_items for insert
-  with check ((select auth.role()) = 'authenticated');
 
 create policy "stock_movements_select" on stock_movements for select
   using ((select current_user_role()) = 'owner');
@@ -464,14 +470,27 @@ create policy "stock_movements_insert" on stock_movements for insert
 create policy "stock_movements_owner_write" on stock_movements for update
   using ((select current_user_role()) = 'owner');
 
--- services: same shape as sales - any signed-in user can read/insert,
--- only owners can update (voiding a service record).
+-- services: same shape as sales - any signed-in user can read, only owners
+-- can update (voiding a service record), and nobody inserts directly;
+-- record_service (013) is the only writer. Same reasoning as 040 above.
 create policy "services_select" on services for select
   using ((select auth.role()) = 'authenticated');
-create policy "services_insert" on services for insert
-  with check ((select auth.role()) = 'authenticated');
 create policy "services_owner_write" on services for update
   using ((select current_user_role()) = 'owner');
+
+-- The other half of 040, and either half alone would deny: Supabase grants
+-- INSERT to anon and authenticated by default on every table in `public`,
+-- which is why the policies were the only thing standing in the way. A
+-- revoke is checked before RLS is ever consulted, so the three tables stay
+-- shut even if a default grant is re-applied or a later migration writes a
+-- new INSERT policy by accident. anon is included for completeness - it
+-- could never have satisfied the old check. Only INSERT goes: the selects
+-- above are untouched, the definer functions are unaffected, and
+-- service_role keeps its own privileges, so the seed and simulation
+-- scripts in web/scripts still write directly.
+revoke insert on sales      from anon, authenticated;
+revoke insert on sale_items from anon, authenticated;
+revoke insert on services   from anon, authenticated;
 
 -- alerts: read-only for everyone signed in; written by the owner-triggered
 -- rules engine (Decision Support screen).

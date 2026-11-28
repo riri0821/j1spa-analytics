@@ -35,6 +35,15 @@ export async function GET(request, { params }) {
     return NextResponse.json({ error: "Forecasting service is unreachable." }, { status: 502 });
   }
 
-  const body = await upstream.json();
+  // Render answers with an HTML 502/503 page while the service cold-boots,
+  // so the body is not always JSON however the request itself went. That is
+  // the service being unavailable, same as the fetch above failing outright.
+  let body;
+  try {
+    body = await upstream.json();
+  } catch {
+    return NextResponse.json({ error: "Forecasting service is unreachable." }, { status: 502 });
+  }
+
   return NextResponse.json(body, { status: upstream.status });
 }

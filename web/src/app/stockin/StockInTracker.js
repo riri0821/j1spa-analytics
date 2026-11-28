@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { theme } from "../dashboard/theme";
 import RecordsTable from "../sales/RecordsTable";
@@ -20,11 +20,19 @@ export default function StockInTracker() {
   const [records, setRecords] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  // Paging the window fires one load per click, and the answers do not come
+  // back in the order they were asked for - a slow request for the month
+  // before used to land on top of the month the picker is now showing. Each
+  // load takes a ticket and drops whatever it has if a newer one has since
+  // started; the newer load owns the loading flag and the rows from then on.
+  const latestRequest = useRef(0);
 
   const { startInstant, endInstantExclusive } = win;
 
   const load = useCallback(
     async () => {
+      const requestId = latestRequest.current + 1;
+      latestRequest.current = requestId;
       setLoading(true);
       setError("");
 
@@ -40,6 +48,7 @@ export default function StockInTracker() {
         p_start: startInstant,
         p_end: endInstantExclusive,
       });
+      if (requestId !== latestRequest.current) return; // superseded
 
       setLoading(false);
       if (queryError) {
