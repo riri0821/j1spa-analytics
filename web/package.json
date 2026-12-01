@@ -19,7 +19,7 @@
     "csv-parse": "^7.0.3",
     "framer-motion": "^13.4.6",
     "lucide-react": "^1.49.0",
-    "next": "^16.4.4",
+    "next": "^16.4.6",
     "react": "19.2.8",
     "react-dom": "19.2.8",
     "recharts": "^3.10.1"
@@ -27,7 +27,7 @@
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
     "eslint": "^9",
-    "eslint-config-next": "^16.4.4",
+    "eslint-config-next": "^16.4.6",
     "tailwindcss": "^4"
   }
 }
