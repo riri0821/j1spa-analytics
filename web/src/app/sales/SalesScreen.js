@@ -48,7 +48,7 @@ export default function SalesScreen({ userId, role, initialTab = "entry" }) {
   const [editSaving, setEditSaving] = useState(false);
 
   const loadRecentSales = useCallback(async () => {
-    const { data: sales } = await supabase
+    const { data: sales, error: loadError } = await supabase
       .from("sales")
       .select(
         "sale_id, sale_ts, total_amount, note, user_id, customer_name, customer_contact, customer_address, customer_vehicle_brand"
@@ -61,6 +61,12 @@ export default function SalesScreen({ userId, role, initialTab = "entry" }) {
       .order("sale_ts", { ascending: false })
       .order("sale_id", { ascending: false })
       .limit(200);
+    // A failed read is not "no sales yet" - say so instead of showing the
+    // empty-list message.
+    if (loadError) {
+      setError("Couldn't load recent sales. Please refresh the page.");
+      return;
+    }
 
     const list = sales ?? [];
     if (list.length === 0) {
@@ -281,10 +287,13 @@ export default function SalesScreen({ userId, role, initialTab = "entry" }) {
   const recentSalesRows = useMemo(() => recentSales.map((s) => ({ ...s, key: s.sale_id })), [recentSales]);
 
   async function fetchSaleDetail(row) {
-    const { data } = await supabase
+    const { data, error: itemsError } = await supabase
       .from("sale_items")
       .select("sku, quantity, unit_price, line_revenue, products(name)")
       .eq("sale_id", row.sale_id);
+    if (itemsError) {
+      return <p className="text-xs text-red-400">Couldn&apos;t load this sale&apos;s items. Please try again.</p>;
+    }
     const items = data ?? [];
     return (
       <>

@@ -363,7 +363,7 @@ never failed and nothing caught it. The file is the record of the fix and is
 idempotent. Its header carries the audit of the other six `return query`
 functions.
 
-`037_cache_rls_role_lookups.sql` is **new and not yet applied**. It rewrites
+`037_cache_rls_role_lookups.sql` is **applied** (confirmed live on 1 Dec 2026). It rewrites
 all 18 RLS policies to call `current_user_role()`, `auth.uid()` and
 `auth.role()` inside a scalar subquery, so each is evaluated once per statement
 rather than once per row. Same logic, no table data touched. Before it, a staff

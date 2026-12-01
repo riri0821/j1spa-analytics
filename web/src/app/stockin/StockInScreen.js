@@ -165,6 +165,14 @@ export default function StockInScreen() {
       setError("No non-zero quantities to record.");
       return;
     }
+    // Units are whole: a quantity like 2.5 would otherwise reach the RPC and
+    // be rejected or rounded by the integer column. Negative whole numbers
+    // stay allowed - they are corrections.
+    const fractional = cart.find((l) => l.qty !== 0 && !Number.isInteger(l.qty));
+    if (fractional) {
+      setError(`Quantities must be whole numbers (${fractional.sku}: ${fractional.qty}).`);
+      return;
+    }
     setError("");
     setRecorded(null);
     setConfirming(true);

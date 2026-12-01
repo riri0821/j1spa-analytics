@@ -86,7 +86,10 @@ export default function StockInTracker() {
     // Aggregated in the database, by owner_stockin_by_supplier. The per-row
     // unit_cost never leaves it - only the supplier totals come back - and
     // the whole SKU history is still covered, unfiltered by date, as before.
-    const { data: breakdownRows } = await supabase.rpc("owner_stockin_by_supplier", { p_sku: row.sku });
+    const { data: breakdownRows, error: breakdownError } = await supabase.rpc("owner_stockin_by_supplier", { p_sku: row.sku });
+    if (breakdownError) {
+      return <p className="text-xs text-red-400">Couldn&apos;t load the supplier breakdown. Please try again.</p>;
+    }
     const breakdown = (breakdownRows ?? []).map((b) => ({
       supplier: b.supplier,
       units: Number(b.units),

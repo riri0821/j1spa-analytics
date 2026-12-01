@@ -57,7 +57,10 @@ export async function recordFailure(admin, identifier) {
   const row = await getRow(admin, identifier);
   const failCount = (row?.fail_count ?? 0) + 1;
 
-  if (failCount <= MAX_ATTEMPTS) {
+  // Strictly below: the MAX_ATTEMPTS-th failure is the one that locks.
+  // `<=` let a third failure through with "0 attempts remaining" and only
+  // locked on the fourth.
+  if (failCount < MAX_ATTEMPTS) {
     await admin.from("login_lockouts").upsert({
       identifier,
       fail_count: failCount,

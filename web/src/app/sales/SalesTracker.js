@@ -151,10 +151,13 @@ export default function SalesTracker() {
   async function fetchDetail(row) {
     if (row.kind === "Service") return <CustomerDetail row={row} />;
 
-    const { data } = await supabase
+    const { data, error: itemsError } = await supabase
       .from("sale_items")
       .select("sku, quantity, unit_price, line_revenue, products(name)")
       .eq("sale_id", row.sale_id);
+    if (itemsError) {
+      return <p className="text-xs text-red-400">Couldn&apos;t load this sale&apos;s items. Please try again.</p>;
+    }
     const items = data ?? [];
     return (
       <>

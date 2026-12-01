@@ -13,6 +13,15 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query
 from service import forecast_product
 
 INTERNAL_KEY = os.environ["FORECAST_SERVICE_KEY"]
+# An empty key would match the header's empty default below, so a request
+# with no key at all would be let in. Refuse to start instead.
+if not INTERNAL_KEY.strip():
+    raise RuntimeError("FORECAST_SERVICE_KEY is set but empty; refusing to start.")
+_INTERNAL_KEY_BYTES = INTERNAL_KEY.encode("utf-8")
+
+# The UI offers 7 to 90 days (and the defense material says the same);
+# anything outside that only burns CPU building a longer daily curve.
+HORIZON_MIN, HORIZON_MAX = 7, 90
 
 
 @asynccontextmanager
@@ -51,7 +60,9 @@ def require_internal_key(x_internal_key: str = Header(default="")):
     # two bytes differ, which leaks the length of the matching prefix
     # through response timing. This key guards a service holding the
     # Supabase service-role key, so it is worth the constant time.
-    if not secrets.compare_digest(x_internal_key, INTERNAL_KEY):
+    # Compared as bytes: compare_digest raises TypeError on a str holding
+    # non-ASCII characters, which turned a bad header into a 500, not a 401.
+    if not secrets.compare_digest(x_internal_key.encode("utf-8"), _INTERNAL_KEY_BYTES):
         raise HTTPException(status_code=401, detail="Invalid or missing X-Internal-Key.")
 
 
@@ -73,6 +84,8 @@ def forecast(sku: str, horizon: int | None = Query(default=None), models: str | 
         {SHORT_TO_FULL[m] for m in models.split(",") if m in SHORT_TO_FULL}
         if models else None
     )
+    if horizon is not None:
+        horizon = max(HORIZON_MIN, min(HORIZON_MAX, horizon))
     result = forecast_product(sku, horizon=horizon, allowed=allowed)
     if "error" in result:
         raise HTTPException(status_code=404, detail=result["error"])

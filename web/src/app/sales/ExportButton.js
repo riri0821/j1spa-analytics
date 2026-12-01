@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { theme } from "../dashboard/theme";
+import { firstOfMonth, startOfWeek, startOfYear, todayInManila } from "@/lib/grossNetRange";
 
 const PRESETS = [
   { key: "today", label: "Today" },
@@ -11,34 +12,16 @@ const PRESETS = [
   { key: "custom", label: "Custom range" },
 ];
 
-function pad(n) {
-  return String(n).padStart(2, "0");
-}
-
-function toDateStr(d) {
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
+// The presets are Manila calendar periods, the same as every other screen
+// and the export routes themselves. Building them from the browser's own
+// clock (getFullYear/getDate) gave a different "today" on any machine not
+// set to Manila time - at 07:30 in Manila a UTC laptop still says yesterday.
 function computeRange(preset) {
-  const now = new Date();
-  if (preset === "today") {
-    const s = toDateStr(now);
-    return { start: s, end: s };
-  }
-  if (preset === "week") {
-    const mondayOffset = (now.getDay() + 6) % 7; // days since Monday
-    const start = new Date(now);
-    start.setDate(now.getDate() - mondayOffset);
-    return { start: toDateStr(start), end: toDateStr(now) };
-  }
-  if (preset === "month") {
-    const start = new Date(now.getFullYear(), now.getMonth(), 1);
-    return { start: toDateStr(start), end: toDateStr(now) };
-  }
-  if (preset === "year") {
-    const start = new Date(now.getFullYear(), 0, 1);
-    return { start: toDateStr(start), end: toDateStr(now) };
-  }
+  const today = todayInManila();
+  if (preset === "today") return { start: today, end: today };
+  if (preset === "week") return { start: startOfWeek(today), end: today };
+  if (preset === "month") return { start: firstOfMonth(today), end: today };
+  if (preset === "year") return { start: startOfYear(today), end: today };
   return null;
 }
 

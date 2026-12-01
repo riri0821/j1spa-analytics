@@ -28,7 +28,7 @@ export default function ServicesScreen({ userId, role }) {
   const [recentServices, setRecentServices] = useState([]);
 
   const loadRecentServices = useCallback(async () => {
-    const { data } = await supabase
+    const { data, error: loadError } = await supabase
       .from("services")
       .select(
         "service_id, service_ts, service_type, total_amount, user_id, customer_name, customer_contact, customer_address, customer_vehicle_brand"
@@ -40,6 +40,11 @@ export default function ServicesScreen({ userId, role }) {
       .order("service_ts", { ascending: false })
       .order("service_id", { ascending: false })
       .limit(200);
+    // A failed read is not "no services yet".
+    if (loadError) {
+      setError("Couldn't load recent services. Please refresh the page.");
+      return;
+    }
 
     // From profile_names(), not an embedded profiles(full_name) - see
     // src/lib/profileNames.js.
