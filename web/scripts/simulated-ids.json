@@ -61,17 +61,33 @@
           "quantity": 8
         }
       ]
+    },
+    {
+      "generatedAt": "2026-12-01T07:00:20.533Z",
+      "dataOrigin": "simulated",
+      "window": {
+        "from": "2026-11-02T17:44:25+08:00",
+        "to": "2026-11-30T17:48:10+08:00"
+      },
+      "sales": {
+        "first": 159956,
+        "last": 160732,
+        "count": 777
+      },
+      "services": {
+        "first": 144,
+        "last": 296,
+        "count": 153
+      }
     }
   ],
   "howToRemove": [
-    "Simulated sales and stock_movements carry note = 'simulated'.",
-    "Services have no note column, so use the service_id ranges in runs[].",
-    "delete from stock_movements where note = 'simulated';",
-    "delete from sale_items where sale_id in (select sale_id from sales where note = 'simulated');",
-    "delete from sales where note = 'simulated';",
+    "Simulated rows carry data_origin = 'simulated' (migration 035).",
+    "delete from stock_movements where data_origin = 'simulated';",
+    "delete from sale_items where sale_id in (select sale_id from sales where data_origin = 'simulated');",
+    "delete from sales where data_origin = 'simulated';",
+    "delete from services where data_origin = 'simulated';  -- or by the id ranges in runs[]",
     "delete from services where service_id between <runs[].services.first> and <runs[].services.last>;",
-    "-- then recompute products.stock_on_hand, or restore it from the backup schema",
-    "-- a run with mode = 'gap' nets to zero per product, so stock_on_hand needs no",
-    "-- restoring for that one: deleting its rows leaves the figure where it was."
+    "-- then recompute products.stock_on_hand, or restore it from the backup schema"
   ]
 }

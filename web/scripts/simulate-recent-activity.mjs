@@ -19,6 +19,17 @@
  * not move, so the rows added have to net to zero per product. See
  * lib/gapFill.mjs. --to is EXCLUSIVE.
  *
+ * --until ends the top-up earlier than the clock, so a run can stop on a
+ * chosen day instead of at the moment it happens:
+ *
+ *   node scripts/simulate-recent-activity.mjs --until 2026-12-01
+ *
+ * EXCLUSIVE, like --to: that call writes nothing dated 1 Dec, so the last
+ * simulated activity is on 30 Nov. It can only bring the end of the window
+ * EARLIER - the end is min(now, that midnight), so a date in the future
+ * changes nothing and no run can write a future row. Top-up mode only; gap
+ * mode's end is --to.
+ *
  * Re-runnable: each run fills the gap between the latest sale/service and
  * now, never writes a future timestamp, and appends its inserted id ranges
  * to scripts/simulated-ids.json. Running it again the morning of a demo adds
@@ -109,6 +120,9 @@ export const BUFFER_MAX_DAYS = 5;
 // than the bare lead time. Without this the projection is right on average
 // and late in practice.
 export const SAFETY_DAYS = 2;
+// --reorder-trigger at-rop only: the smallest order, as a multiple of the
+// product's reorder point. See planDelivery().
+export const AT_ROP_MIN_ORDER_X = 2;
 
 // Deliveries arrive when the shop opens, not spread through the trading day
 // like sales. That is both how it works and what stops a delivery dated
@@ -164,6 +178,55 @@ function gapWindowArgs(argv) {
 
 const gap = gapWindowArgs(process.argv.slice(2));
 
+/**
+ * --until as a Manila midnight. EXCLUSIVE, the same way --to is: the window
+ * ends at the last millisecond before it, so --until 2026-12-01 stops at
+ * 30 Nov 23:59:59.999 and nothing is dated 1 Dec.
+ *
+ * `now` is an inclusive instant everywhere below - simulate() drops an event
+ * only when `ev.ts > now` - which is why this is the midnight minus one
+ * millisecond rather than the midnight itself. planGapFill() spells its own
+ * exclusive end the same way (`manilaDateString(windowEnd - 1)`).
+ */
+function untilArgs(argv) {
+  const i = argv.indexOf("--until");
+  if (i === -1) return null;
+  const until = argv[i + 1] ?? null;
+  if (!until) throw new Error("--until needs a date (YYYY-MM-DD, exclusive)");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(until)) throw new Error(`--until must be YYYY-MM-DD, got "${until}"`);
+  const untilStart = manilaMidnight(until);
+  // The shape check above is not a calendar check: "2026-13-01" parses to
+  // NaN (which would silently plan zero days) and "2026-11-31" rolls over
+  // to 1 Dec (which would silently cap a day later than asked). A flag
+  // whose whole purpose is which day the data stops on has to refuse both.
+  if (!Number.isFinite(untilStart) || manilaDateString(untilStart) !== until) {
+    throw new Error(`--until is not a real date: "${until}"`);
+  }
+  // Gap mode has its own window and never reads `now`, so --until there
+  // would be silently ignored. Say so instead.
+  if (gap) throw new Error("--until is for the top-up; gap mode's end is --to (also exclusive)");
+  return { until, untilStart, endTs: untilStart - 1 };
+}
+
+const untilWindow = untilArgs(process.argv.slice(2));
+
+/**
+ * --reorder-trigger proactive|at-rop. Opt-in; without it the run is the
+ * proactive default exactly as before. See planDelivery() for what each
+ * mode does.
+ */
+export const REORDER_TRIGGERS = ["proactive", "at-rop"];
+function reorderTriggerArg(argv) {
+  const i = argv.indexOf("--reorder-trigger");
+  if (i === -1) return "proactive";
+  const mode = argv[i + 1] ?? null;
+  if (!REORDER_TRIGGERS.includes(mode)) {
+    throw new Error(`--reorder-trigger must be one of ${REORDER_TRIGGERS.join(", ")}, got "${mode}"`);
+  }
+  return mode;
+}
+const reorderTriggerFlag = reorderTriggerArg(process.argv.slice(2));
+
 async function main() {
   const sb = createServiceClient();
   const pageSize = await probePageSize(sb);
@@ -209,7 +272,12 @@ async function main() {
   // would interleave simulated movements with existing ones and break the
   // per-product balance chain.
   const anchor = Math.max(lastSale ?? 0, lastMovement ?? 0, lastService ?? 0);
-  const now = Date.now();
+  // The end of the window, and the only clock read in this script. --until
+  // can bring it earlier but never later: min(), so the "never a future
+  // timestamp" rule holds whatever is passed. Every later use of `now`
+  // (the day loop's last day, the event filter, the delivery clamp, the
+  // printed range) reads this one value.
+  const now = untilWindow ? Math.min(Date.now(), untilWindow.endTs) : Date.now();
   const startTs = gap ? gap.windowStart : anchor + 60000;
 
   console.log(`  latest sale_ts      : ${lastSale ? manilaStamp(lastSale) : "-"}`);
@@ -219,11 +287,26 @@ async function main() {
     console.log(`  GAP MODE            : ${manilaStamp(gap.windowStart)} .. ${manilaStamp(gap.windowEnd)} (Manila, --to exclusive)`);
   } else {
     console.log(`  simulating          : ${manilaStamp(startTs)} .. ${manilaStamp(now)} (Manila)`);
+    if (reorderTriggerFlag !== "proactive") {
+      console.log(`  reorder trigger     : ${reorderTriggerFlag} (opt-in; the default is proactive)`);
+    }
+    if (untilWindow) {
+      console.log(
+        `  --until ${untilWindow.until}   : ` +
+          (now === untilWindow.endTs
+            ? `capped, so the window ends on the day before ${untilWindow.until} (exclusive)`
+            : `ignored - the clock (${manilaStamp(now)}) is already earlier than ${untilWindow.until}`)
+      );
+    }
   }
 
   if (!gap && startTs > now) {
     section("Nothing to do");
-    console.log("  The data already reaches now.");
+    console.log(
+      untilWindow
+        ? `  The data already reaches ${untilWindow.until} (exclusive).`
+        : "  The data already reaches now."
+    );
     return;
   }
 
@@ -538,6 +621,7 @@ export function planDelivery({
   buffer,
   safetyDays = SAFETY_DAYS,
   maxLineQty = 1,
+  trigger = "proactive",
 }) {
   if (dailyDemand <= 0) return null;
 
@@ -548,8 +632,15 @@ export function planDelivery({
   // in lumps of 1-3 units, not in smooth fractions. Triggering on the mean
   // is right on average and late in practice - that was most of the
   // residual stockouts.
+  //
+  // "at-rop" (opt-in, --reorder-trigger at-rop) orders the way a shop
+  // working from its reorder points does: once the balance has come down
+  // to the reorder point, not before. Stock then sits at or below the
+  // reorder point while the delivery is on its way, which is what keeps a
+  // realistic share of the catalog on the Low Stock list; the proactive
+  // default reorders so early that almost nothing ever gets there.
   const cover = dailyDemand * (LEAD_MAX_DAYS + safetyDays);
-  const threshold = reorderPoint + Math.max(cover, maxLineQty);
+  const threshold = trigger === "at-rop" ? reorderPoint : reorderPoint + Math.max(cover, maxLineQty);
   if (have > threshold) return null;
 
   // Order small and often rather than in bulk: the trigger above is what
@@ -558,12 +649,21 @@ export function planDelivery({
   let qty = Math.max(1, Math.round(dailyDemand * (lead + buffer)));
   const floorQty = Math.ceil(threshold + 1 - have);
   if (floorQty > qty) qty = floorQty;
+  // at-rop orders at least AT_ROP_MIN_ORDER_X times the reorder point.
+  // Reordering only at the reorder point leaves every product that sold a
+  // little but never reached it unreplenished, so with demand-sized orders
+  // the catalog drains (about -12% over a month); a minimum order of twice
+  // the reorder point holds total stock within the +/-10% goal.
+  if (trigger === "at-rop") {
+    const minOrder = Math.ceil(reorderPoint * AT_ROP_MIN_ORDER_X);
+    if (minOrder > qty) qty = minOrder;
+  }
   return { qty, threshold };
 }
 
 // ----------------------------------------------------------- simulation
 
-export function simulate({ products, patterns, startTs, now }) {
+export function simulate({ products, patterns, startTs, now, reorderTrigger = reorderTriggerFlag }) {
   const byId = new Map(products.map((p) => [p.product_id, p]));
   const balance = new Map(products.map((p) => [p.product_id, p.stock_on_hand]));
   const openingTotal = products.reduce((s, p) => s + p.stock_on_hand, 0);
@@ -621,12 +721,22 @@ export function simulate({ products, patterns, startTs, now }) {
         lead,
         buffer: randInt(rand, BUFFER_MIN_DAYS, BUFFER_MAX_DAYS),
         maxLineQty,
+        trigger: reorderTrigger,
       });
       if (!order) continue;
 
       // Clamped to the last day rather than dropped. Refusing to deliver in
       // the final few days produced a cliff of stockouts right at "now" that
       // was an artifact of the window ending, not of the shop running dry.
+      // at-rop: an order that cannot arrive before the window ends is still
+      // in transit at its end, as some always are in a working shop. It is
+      // not written and not clamped onto the last day; the product stays at
+      // or below its reorder point, waiting for it. The proactive default
+      // keeps the clamp below.
+      if (reorderTrigger === "at-rop" && addDaysMs(day, lead) > lastDay) {
+        pendingArrival.add(product.product_id);
+        continue;
+      }
       const arrivalDay = Math.min(addDaysMs(day, lead), lastDay);
       const key = manilaDateString(arrivalDay);
       if (!arrivals.has(key)) arrivals.set(key, []);
