@@ -19,7 +19,7 @@
 import { enableBundlerResolve } from "./lib/bundlerResolve.mjs";
 
 enableBundlerResolve();
-const { evaluateDecisionSupport } = await import("../src/lib/decisionSupport.js");
+const { evaluateDecisionSupport, lastCompleteMonth } = await import("../src/lib/decisionSupport.js");
 
 let passed = 0;
 const failures = [];
@@ -43,12 +43,17 @@ function ok(label, cond) {
  * last 3 months as fc30 and the 3 before the final one as avg12, so a
  * [...past, spike] series drives R-04/R-05/R-06 directly.
  */
-function stubClient({ products, monthly, velocity = {}, overrides = [] }) {
-  const monthlyRows = [];
+function stubClient({ products, monthly, velocity = {}, overrides = [], endShift = 0, extraRows = [] }) {
+  const monthlyRows = [...extraRows];
   for (const [sku, units] of Object.entries(monthly)) {
-    // Dates only have to be consecutive and ascending; the engine gap-fills
-    // on its own and never looks at the absolute month.
-    let y = 2024, m = 1;
+    // Consecutive months ending on the last COMPLETE month: the engine reads
+    // history up to there (the month in progress is left out), so a series
+    // ending anywhere else would be padded with zeros or cut short.
+    const end = lastCompleteMonth();
+    // endShift > 0 ends the series that many months earlier: the item has
+    // not sold since.
+    let y = end.year, m = end.month - endShift - (units.length - 1);
+    while (m < 1) { m += 12; y -= 1; }
     for (const u of units) {
       monthlyRows.push({ sku, year: y, month: m, units: u });
       if (++m > 12) { m = 1; y += 1; }
@@ -202,6 +207,30 @@ const traceOf = (result, sku) => result.advisories.find((a) => a.sku === sku)?.r
   );
   is("every product lands in exactly one category", r.advisories.length + r.noAction.length, products.length);
   is("units add up to total stock", r.unitsByType.low_stock + r.unitsByType.demand_spike + r.unitsByType.overstock + r.noActionUnits, r.totalUnits);
+}
+
+// ------------------------------------- history runs to the last full month
+{
+  // The same spike shape as above, but the item last sold 3 months ago.
+  // Those 3 empty months are demand too: fc30 becomes 0, so it is no longer
+  // a spike (it was one when the history stopped at the last sale).
+  const stale = await evaluateDecisionSupport(
+    stubClient({ products: [product("P1")], monthly: { P1: [6, 6, 6, 18] }, endShift: 3 })
+  );
+  is("months after the last sale count as zero demand", typeOf(stale, "P1") === "demand_spike", false);
+
+  // A big figure in the month in progress is not read as a spike: that month
+  // is incomplete and left out until it ends.
+  const end = lastCompleteMonth();
+  const current = end.month === 12 ? { year: end.year + 1, month: 1 } : { year: end.year, month: end.month + 1 };
+  const partial = await evaluateDecisionSupport(
+    stubClient({
+      products: [product("P1")],
+      monthly: { P1: [6, 6, 6, 6] },
+      extraRows: [{ sku: "P1", ...current, units: 500 }],
+    })
+  );
+  is("the month in progress is left out", typeOf(partial, "P1") === "demand_spike", false);
 }
 
 if (failures.length > 0) {

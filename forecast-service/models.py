@@ -76,10 +76,26 @@ def arima_forecast(y: pd.Series, order=(1, 1, 1)) -> float:
     return _clip(float(fit.forecast(1)[0]))
 
 
-def holt_winters_forecast(y: pd.Series, seasonal_periods: int = 12) -> float:
+def hw_uses_season(n_obs: int, backtest_months: int, seasonal_periods: int = 12) -> bool:
+    """Whether Holt-Winters fits its seasonal variant for a series of n_obs
+    months - decided ONCE per series, so the back-test and the final forecast
+    use the same model. Seasonal only if even the shortest back-test training
+    window still holds two full seasons. Deciding it per fit instead meant a
+    24-29 month series was back-tested (and so selected) on the trend-only
+    variant, while the forecast it then showed came from the seasonal one."""
+    k = backtest_months
+    if n_obs <= k + 2:
+        k = max(1, n_obs - 3)
+    return (n_obs - k) >= 2 * seasonal_periods
+
+
+def holt_winters_forecast(y: pd.Series, seasonal_periods: int = 12, use_season: bool | None = None) -> float:
     """3.5.5 Holt-Winters exponential smoothing (additive trend + seasonality
-    when at least two full seasons are available, otherwise trend only)."""
-    seasonal = "add" if len(y) >= 2 * seasonal_periods else None
+    when at least two full seasons are available, otherwise trend only).
+    `use_season` pins the variant; None decides it from this series alone."""
+    if use_season is None:
+        use_season = len(y) >= 2 * seasonal_periods
+    seasonal = "add" if use_season else None
     sp = seasonal_periods if seasonal else None
     fit = ExponentialSmoothing(
         y.to_numpy(dtype=float), trend="add", seasonal=seasonal,
@@ -115,7 +131,8 @@ SHORT = {
 MAX_PATH_MONTHS = 4
 
 
-def forecast_path(name: str, y: pd.Series, steps: int = MAX_PATH_MONTHS) -> list[float]:
+def forecast_path(name: str, y: pd.Series, steps: int = MAX_PATH_MONTHS,
+                  hw_season: bool | None = None) -> list[float]:
     """Multi-step monthly forecast path for one model.
 
     `path[0]` is exactly the one-step-ahead forecast that this model's
@@ -132,7 +149,8 @@ def forecast_path(name: str, y: pd.Series, steps: int = MAX_PATH_MONTHS) -> list
         fit = ARIMA(y.to_numpy(dtype=float), order=(1, 1, 1)).fit()
         return [_clip(v) for v in fit.forecast(steps)]
     if name == "Holt-Winters":
-        sp = 12 if len(y) >= 24 else None
+        use = (len(y) >= 24) if hw_season is None else hw_season
+        sp = 12 if use else None
         fit = ExponentialSmoothing(
             y.to_numpy(dtype=float), trend="add", seasonal="add" if sp else None,
             seasonal_periods=sp, initialization_method="estimated").fit()

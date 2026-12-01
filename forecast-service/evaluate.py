@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from models import REGISTRY, forecast_path
+from models import REGISTRY, forecast_path, holt_winters_forecast, hw_uses_season
 
 
 def _metrics(actual: np.ndarray, pred: np.ndarray) -> dict:
@@ -65,11 +65,17 @@ def evaluate_one(y: pd.Series, name: str, backtest_months: int) -> dict | None:
     fn, min_obs = REGISTRY[name]
     if len(y) < min_obs:
         return None
+    # Holt-Winters: one variant per series, for the back-test AND the final
+    # forecast, so the model that wins on MSE is the model that is shown.
+    hw_season = None
+    if name == "Holt-Winters":
+        hw_season = hw_uses_season(len(y), backtest_months)
+        fn = lambda train, _s=hw_season: holt_winters_forecast(train, use_season=_s)  # noqa: E731
     m = rolling_backtest(y, fn, backtest_months)
     if m is None:
         return None
     try:
-        path = forecast_path(name, y)
+        path = forecast_path(name, y, hw_season=hw_season)
     except Exception:
         return None
     m["path"] = tuple(path)

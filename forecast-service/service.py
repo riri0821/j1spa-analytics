@@ -31,7 +31,7 @@ import pandas as pd
 from config import config
 from db import supabase
 from evaluate import evaluate_one, candidate_names
-from models import forecast_path, SHORT
+from models import forecast_path, hw_uses_season, SHORT
 
 
 def _fingerprint(y: pd.Series) -> tuple:
@@ -100,11 +100,30 @@ def _long_path_cached(fp: tuple, name: str, steps: int) -> tuple[float, ...]:
     longer than MAX_PATH_MONTHS. The API takes an arbitrary ?horizon=, so this
     stays reachable; every request the app itself makes slices the fit the
     model comparison already paid for and never gets here."""
-    return tuple(forecast_path(name, _series_from_fingerprint(fp), steps))
+    y = _series_from_fingerprint(fp)
+    hw_season = hw_uses_season(len(y), config.BACKTEST_MONTHS) if name == "Holt-Winters" else None
+    return tuple(forecast_path(name, y, steps, hw_season=hw_season))
 
 
-def monthly_series(sku: str) -> pd.Series:
-    """Gap-free monthly unit-demand series for one SKU."""
+def last_complete_month(now: pd.Timestamp | None = None) -> pd.Period:
+    """The last COMPLETE calendar month in Manila (monthly_demand groups by
+    Manila month). The month in progress is never part of the history."""
+    now = now if now is not None else pd.Timestamp.now(tz="Asia/Manila")
+    return now.tz_convert("Asia/Manila").to_period("M") - 1 if now.tzinfo else now.to_period("M") - 1
+
+
+def monthly_series(sku: str, through: pd.Period | None = None) -> pd.Series:
+    """Gap-free monthly unit-demand series for one SKU, from its first sale
+    to the last COMPLETE month.
+
+    Two things this used to get wrong. It stopped at the SKU's own last
+    sale, so an item last sold in June was forecast from June's level - the
+    empty months since are demand too, and leaving them out made forecasts
+    too high and days-to-depletion too optimistic. And it kept the month in
+    progress, so on the 3rd a month holding three days of sales was read as
+    a full month, dragging every moving average and the curve's start rate
+    down. Both are fixed by ending the index at the last complete month."""
+    through = through if through is not None else last_complete_month()
     resp = supabase.rpc("monthly_demand", {"p_sku": sku}).execute()
     rows = resp.data or []
     if not rows:
@@ -112,7 +131,10 @@ def monthly_series(sku: str) -> pd.Series:
     idx = pd.PeriodIndex(
         [pd.Period(year=r["year"], month=r["month"], freq="M") for r in rows], freq="M")
     s = pd.Series([float(r["units"]) for r in rows], index=idx)
-    full = pd.period_range(s.index.min(), s.index.max(), freq="M")
+    s = s[s.index <= through]
+    if s.empty:
+        return pd.Series(dtype=float)
+    full = pd.period_range(s.index.min(), through, freq="M")
     return s.reindex(full, fill_value=0.0)
 
 
@@ -191,6 +213,25 @@ def forecast_product(sku: str, horizon: int | None = None,
     allowed_key = tuple(sorted(allowed)) if allowed else None
     ev = _evaluate_all_cached(fp, config.BACKTEST_MONTHS, config.MIN_MONTHS_HISTORY, allowed_key)
     best = ev["chosen"]
+
+    # No model could run - one month of history is too short even for the
+    # Simple Moving Average (two observations). There is then no forecast:
+    # the item gets one once a second month is recorded. Earlier this fell
+    # through to a moving-average path that no model produced, so the
+    # response carried depletion and coverage figures alongside
+    # chosen = None. The workspace already shows the "too short" notice for
+    # this shape and nothing else, so the screen is unchanged.
+    if best is None:
+        return {**ctx, "horizon": horizon, "months_history": int(len(y)),
+                "observations_used": int((y > 0).sum()),
+                "insufficient_history": True,
+                "models": {}, "chosen": None, "best_fit_short": None,
+                "forecast_next_month": 0.0,
+                "forecast_30d": 0.0, "forecast_total_horizon": 0.0,
+                "forecast_curve": [0.0] * horizon, "forecast_monthly": [],
+                "days_to_depletion": None, "coverage_gap": None,
+                "stockout_risk": False, "history": hist,
+                "as_of": pd.Timestamp.today().strftime("%b %d, %Y")}
 
     # No fit here at all. The model comparison above already produced the
     # chosen model's multi-step path off the same fit it used for the

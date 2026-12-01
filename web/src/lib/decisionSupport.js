@@ -12,6 +12,7 @@
  */
 import { fetchAllRows } from "./analytics";
 import { ALERT_INSERT_CHUNK, advisoryFingerprint, chunkRows } from "./alertsBatch";
+import { todayInManila } from "./grossNetRange";
 
 const LEAD_TIME_DAYS = 30; // config.SUPPLIER_LEAD_TIME_DAYS
 const SPIKE_THRESHOLD_PCT = 30.0; // config.SPIKE_THRESHOLD_PCT
@@ -35,18 +36,32 @@ function median(values) {
   return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
 }
 
-// Same gap-fill as getSalesHeatmap/monthly_series: a month with zero sales
-// inside the SKU's own historical span is a real 0, not a missing point -
-// skipping it would silently inflate the moving averages below.
-function gapFilledUnits(rows) {
-  if (rows.length === 0) return [];
-  const sorted = [...rows].sort((a, b) => a.year * 12 + a.month - (b.year * 12 + b.month));
+/**
+ * The last COMPLETE calendar month in Manila, as { year, month }. The month
+ * in progress is left out of the history: a month three days old holds three
+ * days of sales and would read as a collapse in demand.
+ */
+export function lastCompleteMonth(today = todayInManila()) {
+  const [y, m] = today.split("-").map(Number);
+  return m === 1 ? { year: y - 1, month: 12 } : { year: y, month: m - 1 };
+}
+
+// Same gap-fill as monthly_series: a month with zero sales inside the
+// SKU's span is a real 0, not a missing point - skipping it would silently
+// inflate the moving averages below. The span runs to the last COMPLETE
+// month, not to the SKU's own last sale: an item last sold in June has sold
+// nothing since, and those empty months are demand too. Ending at its last
+// sale read June's level as the current rate.
+function gapFilledUnits(rows, through) {
+  const upTo = through.year * 12 + through.month;
+  const kept = rows.filter((r) => r.year * 12 + r.month <= upTo);
+  if (kept.length === 0) return [];
+  const sorted = [...kept].sort((a, b) => a.year * 12 + a.month - (b.year * 12 + b.month));
   const map = new Map(sorted.map((r) => [`${r.year}-${r.month}`, Number(r.units)]));
   const first = sorted[0];
-  const last = sorted[sorted.length - 1];
   const out = [];
   let y = first.year, m = first.month;
-  while (y * 12 + m <= last.year * 12 + last.month) {
+  while (y * 12 + m <= upTo) {
     out.push(map.get(`${y}-${m}`) ?? 0);
     m += 1;
     if (m > 12) {
@@ -204,7 +219,7 @@ async function loadLatestBatch(supabase) {
   return { batchId: newest.batch_id, generatedAt: newest.generated_ts, rows };
 }
 
-export async function evaluateDecisionSupport(supabase) {
+export async function evaluateDecisionSupport(supabase, { through = lastCompleteMonth() } = {}) {
   const [{ data: velocityRows, error: velocityError }, products, { data: monthlyRows }, { data: overrideRows }] =
     await Promise.all([
     // Both paged: a plain select stops at PostgREST's 1000-row default, which
@@ -265,7 +280,7 @@ export async function evaluateDecisionSupport(supabase) {
   }
   const monthlyBySku = new Map();
   for (const p of products) {
-    monthlyBySku.set(p.sku, gapFilledUnits(rowsBySku.get(p.sku) ?? []));
+    monthlyBySku.set(p.sku, gapFilledUnits(rowsBySku.get(p.sku) ?? [], through));
   }
 
   const advisories = [];
