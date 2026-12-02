@@ -13,6 +13,10 @@ const inputStyle = { backgroundColor: theme.cardBgAlt, borderColor: theme.border
 // the term ("5x oil", "5 x oil") since that's a common shorthand too.
 const QUICK_LINE_RE = /^(\d+)\s*x?\s+(.+)$/i;
 
+// Same cap as the Products screen: owner_product_catalog() clamps p_limit to
+// 2000, which covers the whole catalog.
+const CATALOG_LIMIT = 2000;
+
 function findMatches(term, catalog) {
   const t = term.trim().toLowerCase();
   if (!t) return [];
@@ -43,6 +47,44 @@ export default function StockInScreen() {
   const [editingSupplierId, setEditingSupplierId] = useState(null);
   const [supplierDraft, setSupplierDraft] = useState("");
 
+  // products.supplier is owner-only from migration 041, so it no longer comes
+  // back with the picker's own select - the picker reads products with the
+  // user's session, and the owner's session is `authenticated` too. It comes
+  // from owner_product_catalog() (migration 033, security definer, already
+  // used by the Products screen) as a product_id -> supplier map, merged into
+  // the rows below. This screen is owner-only - app/stockin/page.js redirects
+  // every non-owner to /sales - so the function never refuses its caller
+  // here; if the call fails anyway the Supplier cells are blank and
+  // everything else on the screen still works.
+  const [suppliers, setSuppliers] = useState(() => new Map());
+
+  const loadSuppliers = useCallback(async () => {
+    const { data, error: failed } = await supabase.rpc("owner_product_catalog", {
+      p_search: null,
+      p_category: null,
+      p_limit: CATALOG_LIMIT,
+    });
+    if (failed) {
+      console.error("supplier read failed:", failed.message);
+      return;
+    }
+    setSuppliers(new Map((data ?? []).map((p) => [p.product_id, p.supplier])));
+  }, [supabase]);
+
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    loadSuppliers();
+  }, [loadSuppliers]);
+
+  const supplierOf = (product_id) => suppliers.get(product_id) ?? null;
+  // "Unknown" only once the owner path has actually said this product's
+  // supplier is empty, which is what the cell showed before. Blank while the
+  // map holds no entry for it at all - the read failed, or has not landed
+  // yet - rather than claiming a supplier is unknown when it simply was not
+  // read.
+  const supplierText = (product_id) =>
+    suppliers.has(product_id) ? suppliers.get(product_id) || "Unknown" : "";
+
   // Quick entry: paste lines like "5 oil" / "10 J1-0485" and resolve them
   // against the full catalog, same shorthand his old system supported.
   const [catalog, setCatalog] = useState([]);
@@ -55,7 +97,9 @@ export default function StockInScreen() {
   // by name simply never matched.
   const loadCatalog = useCallback(async () => {
     const { rows, error: failed } = await fetchActiveProducts(supabase, {
-      columns: "product_id, sku, name, brand, supplier, stock_on_hand, reorder_point",
+      // No supplier: owner-only from migration 041, and quick entry matches
+      // on sku/name/brand only. The Supplier cells come from the map above.
+      columns: "product_id, sku, name, brand, stock_on_hand, reorder_point",
       searchFields: [],
     });
     if (failed) console.error("quick-entry catalog read failed:", failed);
@@ -85,7 +129,7 @@ export default function StockInScreen() {
 
   function startEditSupplier(p) {
     setEditingSupplierId(p.product_id);
-    setSupplierDraft(p.supplier ?? "");
+    setSupplierDraft(supplierOf(p.product_id) ?? "");
   }
 
   async function saveSupplier(product_id) {
@@ -103,9 +147,10 @@ export default function StockInScreen() {
       return;
     }
     // The picker owns the visible rows, so re-read them rather than patching
-    // a local copy; the quick-entry catalog is still updated in place.
+    // a local copy; the supplier map is still updated in place, since the
+    // picker's rows no longer carry the column.
     setCatalogVersion((v) => v + 1);
-    setCatalog((prev) => prev.map((p) => (p.product_id === product_id ? { ...p, supplier: value } : p)));
+    setSuppliers((prev) => new Map(prev).set(product_id, value));
     setEditingSupplierId(null);
   }
 
@@ -394,7 +439,7 @@ export default function StockInScreen() {
 
           {/* Product picker: category first, then the item */}
           <CategoryProductPicker
-            columns="product_id, sku, name, category, brand, supplier, stock_on_hand, reorder_point"
+            columns="product_id, sku, name, category, brand, stock_on_hand, reorder_point"
             searchFields={["name", "sku", "brand"]}
             searchPlaceholder="Search name, SKU, brand..."
             refreshKey={catalogVersion}
@@ -443,8 +488,8 @@ export default function StockInScreen() {
                       </button>
                     </div>
                   ) : (
-                    <span style={{ color: p.supplier ? theme.textSecondary : theme.textMuted }}>
-                      {p.supplier || "Unknown"}
+                    <span style={{ color: supplierOf(p.product_id) ? theme.textSecondary : theme.textMuted }}>
+                      {supplierText(p.product_id)}
                     </span>
                   )}
                 </td>

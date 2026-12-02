@@ -34,8 +34,30 @@ export async function POST(request) {
     return NextResponse.json({ error: "Only staff accounts can be deactivated." }, { status: 400 });
   }
 
-  const { error } = await admin.from("profiles").update({ is_active: !target.is_active }).eq("id", id);
+  const nextActive = !target.is_active;
+
+  const { error } = await admin.from("profiles").update({ is_active: nextActive }).eq("id", id);
   if (error) return NextResponse.json({ error: error.message }, { status: 400 });
 
-  return NextResponse.json({ ok: true, is_active: !target.is_active });
+  // The flag alone only stops the next sign-in and the per-request check in
+  // proxy.js. The session a deactivated account already holds keeps its
+  // refresh token, so banning the auth user is what actually ends it:
+  // Supabase stops refreshing and stops accepting the password. Lifted again
+  // on reactivate, or the account could never sign in afterwards.
+  //
+  // 876000h is 100 years - Supabase has no "forever", and the reactivate
+  // path is what ends it, not the clock.
+  const { error: banError } = await admin.auth.admin.updateUserById(id, {
+    ban_duration: nextActive ? "none" : "876000h",
+  });
+  if (banError) {
+    // Roll the flag back, so the flag and the ban can never disagree: a
+    // profile marked inactive with a usable session is the hole this closes,
+    // and a reactivated profile that still cannot sign in looks like a
+    // broken login. Either way the owner is told, and can try again.
+    await admin.from("profiles").update({ is_active: target.is_active }).eq("id", id);
+    return NextResponse.json({ error: banError.message }, { status: 400 });
+  }
+
+  return NextResponse.json({ ok: true, is_active: nextActive });
 }

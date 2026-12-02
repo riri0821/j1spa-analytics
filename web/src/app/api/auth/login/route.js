@@ -43,6 +43,22 @@ export async function POST(request) {
   });
 
   if (signInError) {
+    // A deactivated account is also banned in Supabase Auth
+    // (api/settings/toggle-user, so its refresh token stops working), which
+    // means its sign-in fails HERE rather than at the is_active check below.
+    // Same message and same status as that check - without this it read as
+    // "Invalid email or password", and burned a lockout attempt for an
+    // account whose password may well have been right. Deliberately no
+    // recordFailure: the lockout counts password guesses, and this is not
+    // one. error.code first, the message only as a fallback.
+    const banned = signInError.code === "user_banned" || /banned/i.test(signInError.message ?? "");
+    if (banned) {
+      return NextResponse.json(
+        { error: "This account has been deactivated. Contact the owner." },
+        { status: 403 }
+      );
+    }
+
     const fail = await recordFailure(admin, identifier);
     const message = fail.locked
       ? fail.message

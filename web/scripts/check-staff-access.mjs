@@ -2,8 +2,8 @@
 /**
  * Prove what a real staff session can and cannot read.
  *
- *   node scripts/check-staff-access.mjs --expect=before   # before 034: the hole is open
- *   node scripts/check-staff-access.mjs --expect=after    # after 034: it must be shut
+ *   node scripts/check-staff-access.mjs --expect=before   # before 034/041: the holes are open
+ *   node scripts/check-staff-access.mjs --expect=after    # after 034/041: they must be shut
  *
  * Owner and staff both authenticate as the Postgres role `authenticated`,
  * and RLS is row-level, so "staff cannot see cost" is a claim about the
@@ -28,6 +28,17 @@
  * it must pass in BOTH modes once 033 is applied. Before that it reports the
  * owner_* functions as missing and both undo RPCs as FAIL, which is accurate
  * - that is the bypass 033 closes.
+ *
+ * TWO GROUPS BELONG TO MIGRATION 041 and follow the --expect flag the same
+ * way the cost groups follow it, because 041 is the same shape of change:
+ * "Supplier and demand" (products.supplier, monthly_demand,
+ * monthly_demand_all) and "Deactivated staff" - a staff session that was
+ * signed in BEFORE the owner deactivated the account, which kept working
+ * against PostgREST because current_user_role() never looked at is_active.
+ * Under --expect=after they FAIL until 041 is applied, which is accurate:
+ * that is the state 041 changes. One probe in the deactivated group is about
+ * the app half instead (api/settings/toggle-user bans the auth user, so no
+ * new session can be issued) and holds in both modes.
  *
  * Three groups belong to migration 035 and likewise hold in both modes:
  * that edit_sale refuses staff while undo_sale and undo_service do not,
@@ -287,6 +298,24 @@ try {
   await probe("Profit views and RPCs", "dashboard_margin_trend()", costWant, () => staff.rpc("dashboard_margin_trend"));
   await probe("Profit views and RPCs", "dashboard_gross_net_range()", costWant, () =>
     staff.rpc("dashboard_gross_net_range", { p_start: "2026-10-01", p_end: "2026-10-07", p_bucket: "day" })
+  );
+
+  // ------------------------------------------------- supplier and demand
+  //
+  // Migration 041. products.supplier is a column privilege, like cost: 034
+  // re-granted it by name and 039 then filled it with the real supplier
+  // names, so a staff session could read every supplier the shop buys from.
+  // monthly_demand/monthly_demand_all carry no money, but they are the whole
+  // sales history per SKU and staff have no analytics screen at all; they are
+  // owner-or-service_role now, checked inside the function.
+  await probe("Supplier and demand", "products.supplier", costWant, () =>
+    staff.from("products").select("sku, supplier").limit(1)
+  );
+  await probe("Supplier and demand", "monthly_demand_all() (every SKU's history)", costWant, () =>
+    staff.rpc("monthly_demand_all")
+  );
+  await probe("Supplier and demand", `monthly_demand("${TIMED_SKU}")`, costWant, () =>
+    staff.rpc("monthly_demand", { p_sku: TIMED_SKU })
   );
 
   // ------------------------------------------------------ owner-only tables
@@ -627,9 +656,6 @@ try {
   await probe("Staff can still work", "their own profile", "allowed", () =>
     staff.from("profiles").select("id, username, role").eq("id", userId)
   );
-  await probe("Staff can still work", "monthly_demand_all() (quantities, no money)", "allowed", () =>
-    staff.rpc("monthly_demand_all")
-  );
 
   // confirm_sale: the point is that it is reachable. An empty cart must be
   // refused for the CART, not for permissions - "No items to record." means
@@ -645,6 +671,93 @@ try {
       refusedForTheCart && !refusedForAccess ? "PASS" : "FAIL",
       message ? `"${message.slice(0, 70)}"` : "no error at all, which an empty cart should have produced"
     );
+  }
+
+  // ------------------------------------------------------ deactivated staff
+  //
+  // Migration 041, item 3. Deactivation was only ever enforced in
+  // web/src/proxy.js and the login route, so the session a staff member
+  // already held kept working against PostgREST: current_user_role() read
+  // `select role from profiles where id = auth.uid()` and never looked at
+  // is_active.
+  //
+  // So: a THIRD temporary user, signed in with the anon key the way a
+  // browser is, and only then deactivated - the flag flipped with the
+  // service-role client, exactly as api/settings/toggle-user does it. The
+  // session below is the one that was issued before that flip, which is the
+  // whole point; its access token is still inside its lifetime.
+  //
+  // Deleted in the same finally block as the others.
+  {
+    const victim = await makeTempUser("inactive");
+    const inactive = createAnonClient();
+    const { error: victimSignIn } = await inactive.auth.signInWithPassword({
+      email: victim.email,
+      password: victim.password,
+    });
+    if (victimSignIn) {
+      record("Deactivated staff", "sign in", "SKIP", `could not sign in: ${victimSignIn.message}`);
+    } else {
+      const { error: flagError } = await admin.from("profiles").update({ is_active: false }).eq("id", victim.id);
+      if (flagError) {
+        record("Deactivated staff", "set-up", "SKIP", `could not deactivate: ${flagError.message}`);
+      } else {
+        record("Deactivated staff", "set-up: signed in first, deactivated after", "PASS", "is_active = false");
+
+        // The reads the four `auth.role() = 'authenticated'` select policies
+        // used to allow for this session regardless of is_active.
+        await probe("Deactivated staff", "products, with the session it already had", costWant, () =>
+          inactive.from("products").select("product_id, sku").limit(1)
+        );
+        await probe("Deactivated staff", "sales, with the session it already had", costWant, () =>
+          inactive.from("sales").select("sale_id, sale_ts").limit(1)
+        );
+
+        // confirm_sale, the mirror image of the staff probe above: here an
+        // empty cart being refused FOR THE CART is the failure, because it
+        // means the call got past every access check and a real cart would
+        // have been recorded. After 041 current_user_role() is null for this
+        // caller, so the function stops at its existing null-role guard.
+        const { error } = await inactive.rpc("confirm_sale", {
+          items: [],
+          note: "staff access check (deactivated)",
+        });
+        const message = error?.message ?? "";
+        const refusedForTheCart = /no items to record/i.test(message);
+        const refusedForAccess = /no profile found|deactivated|permission|denied|not allowed/i.test(message);
+        record(
+          "Deactivated staff",
+          "confirm_sale(), with the session it already had",
+          AFTER ? (refusedForAccess && !refusedForTheCart ? "PASS" : "FAIL") : refusedForTheCart ? "PASS" : "FAIL",
+          message ? `"${message.slice(0, 70)}"` : "no error at all, which an empty cart should have produced"
+        );
+
+        // The app half, which holds in BOTH modes because it is not in the
+        // migration: api/settings/toggle-user bans the auth user as well as
+        // flipping the flag, so Supabase itself stops issuing sessions - the
+        // refresh token goes with it. Done here with the same admin call that
+        // route makes, then a FRESH sign-in attempt on its own client, which
+        // must fail.
+        const { error: banError } = await admin.auth.admin.updateUserById(victim.id, {
+          ban_duration: "876000h",
+        });
+        if (banError) {
+          record("Deactivated staff", "ban the auth user", "SKIP", `could not ban: ${banError.message}`);
+        } else {
+          const fresh = createAnonClient();
+          const { error: freshSignIn } = await fresh.auth.signInWithPassword({
+            email: victim.email,
+            password: victim.password,
+          });
+          record(
+            "Deactivated staff",
+            "a FRESH sign-in, once the auth user is banned",
+            freshSignIn ? "PASS" : "FAIL",
+            freshSignIn ? `"${freshSignIn.message.slice(0, 70)}"` : "signed in, with the account banned"
+          );
+        }
+      }
+    }
   }
 
   // =====================================================================
@@ -847,6 +960,12 @@ try {
         "Cost columns": beforeOrAfter,
         "Profit views and RPCs": beforeOrAfter,
         "Owner-only tables": beforeOrAfter,
+        "Supplier and demand": AFTER
+          ? "must be DENIED - migration 041, the same shape of change as 034"
+          : "expected to succeed, documenting the hole 041 closes",
+        "Deactivated staff": AFTER
+          ? "a session issued BEFORE the deactivation must be DENIED - migration 041"
+          : "expected to still work, documenting the hole 041 closes (the ban probe holds in both modes)",
         "Owner-only functions": "must be DENIED in both modes - the check is inside the function",
         "No-profile caller":
           "current_user_role() is NULL here: every owner_* function, and both undo RPCs, must DENY",
@@ -887,13 +1006,27 @@ try {
     console.log("");
   }
   for (const r of failed) console.log(`  FAIL  ${r.label}: ${r.detail}`);
+  if (AFTER) {
+    const only041 =
+      failed.length > 0 &&
+      failed.every((r) => r.group === "Supplier and demand" || r.group === "Deactivated staff");
+    if (only041) {
+      console.log("");
+      console.log("  Every failure above is in a group that belongs to migration 041");
+      console.log("  (sql/migrations/041_tighten_staff_permissions.sql). If that file has not");
+      console.log("  been applied yet, this is the BEFORE picture for those two groups and");
+      console.log("  the rest of the run is green - apply 041 and re-run.");
+    }
+  }
   if (!AFTER) {
     const only033 = failed.length > 0 && failed.every((r) => r.group === "No-profile caller");
     const only035 =
       failed.length > 0 &&
       failed.every((r) => r.group === "Editing a sale" || r.group === "Provenance tag" || r.group === "Colleagues' names");
     console.log("  This is the BEFORE picture. The cost reads succeeding is the hole that");
-    console.log("  migration 034 closes; re-run with --expect=after once it is applied.");
+    console.log("  migration 034 closes, and the supplier, demand and deactivated-staff");
+    console.log("  groups succeeding is the hole 041 closes; re-run with --expect=after");
+    console.log("  once they are applied.");
     if (only033) {
       console.log("");
       console.log("  The failures above are all in the no-profile group, which is about");

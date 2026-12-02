@@ -77,7 +77,10 @@ export default async function LedgerPage({ params, searchParams }) {
     // its date, which was the bug (an imported catalogue's created_at is the
     // import date, later than the movements it sat above). Nothing else on
     // this page reads it.
-    .select("product_id, sku, name, category, brand, supplier, unit_price, reorder_point, stock_on_hand")
+    // No supplier either: migration 041 revokes that column from
+    // `authenticated`, which the owner's own session is too. It comes from
+    // owner_product_catalog() below instead.
+    .select("product_id, sku, name, category, brand, unit_price, reorder_point, stock_on_hand")
     .ilike("sku", escapeLikeTerm(requestedSku))
     .maybeSingle();
 
@@ -91,6 +94,30 @@ export default async function LedgerPage({ params, searchParams }) {
         </Card>
       </Shell>
     );
+  }
+
+  // Supplier through the owner-checked function the Products screen reads
+  // (migration 033), because the column itself is owner-only from 041 and a
+  // definer function is not subject to column privileges. The function
+  // escapes the LIKE metacharacters in p_search itself, and it searches
+  // name/sku/supplier/category, so the exact SKU is picked out of whatever
+  // comes back. A failure or a miss leaves the detail exactly as it renders
+  // for a product with no supplier - this lookup must never take the page
+  // down.
+  let supplier = null;
+  try {
+    const { data: catalogRows, error: supplierError } = await supabase.rpc("owner_product_catalog", {
+      p_search: product.sku,
+      p_category: null,
+      p_limit: 2000,
+    });
+    if (supplierError) {
+      console.error(`ledger: supplier lookup failed for ${product.sku}:`, supplierError.message);
+    } else {
+      supplier = (catalogRows ?? []).find((r) => r.sku === product.sku)?.supplier ?? null;
+    }
+  } catch (err) {
+    console.error(`ledger: supplier lookup threw for ${product.sku}:`, err.message);
   }
 
   const movements = await fetchAllMovements(supabase, product.product_id);
@@ -153,7 +180,7 @@ export default async function LedgerPage({ params, searchParams }) {
           <dl className="grid gap-4 text-sm sm:grid-cols-3 lg:grid-cols-6">
             <Detail label="Category" value={product.category} />
             <Detail label="Brand" value={product.brand} />
-            <Detail label="Supplier" value={product.supplier} />
+            <Detail label="Supplier" value={supplier} />
             <Detail label="Unit price" value={peso(product.unit_price)} numeric />
             <Detail label="Stock on hand" value={product.stock_on_hand} numeric />
             <Detail label="Reorder point" value={product.reorder_point} numeric />
