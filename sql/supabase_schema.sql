@@ -98,11 +98,29 @@ language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_base     text;
+  v_username text;
 begin
+  -- The fallback has to be unique, because profiles.username is: every
+  -- account api/settings/add-staff creates takes its username from the
+  -- email's local part, so adding juan@b.com after juan@a.com failed the
+  -- INSERT, which failed the trigger, which failed the whole createUser
+  -- call. The suffix is the first 8 hex digits of the new auth user's own
+  -- id - unique by construction, no loop, and left(.., 55) keeps the result
+  -- inside username's varchar(64). Existing usernames never change; this
+  -- runs on insert only. See
+  -- sql/migrations/041_tighten_staff_permissions.sql.
+  v_base := coalesce(new.raw_user_meta_data ->> 'username', split_part(new.email, '@', 1));
+  v_username := v_base;
+  if exists (select 1 from public.profiles where username = v_username) then
+    v_username := left(v_base, 55) || '-' || left(replace(new.id::text, '-', ''), 8);
+  end if;
+
   insert into public.profiles (id, username, full_name, role)
   values (
     new.id,
-    coalesce(new.raw_user_meta_data ->> 'username', split_part(new.email, '@', 1)),
+    v_username,
     coalesce(new.raw_user_meta_data ->> 'full_name', split_part(new.email, '@', 1)),
     -- Hard-coded, NOT read from raw_user_meta_data: that metadata is
     -- supplied by whoever makes the sign-up request, so reading a role out
@@ -120,6 +138,17 @@ create trigger on_auth_user_created
 
 -- Reads the caller's own role, bypassing RLS (security definer) so RLS
 -- policies below can call this without recursing back into `profiles`.
+--
+-- `and is_active`: a deactivated account has no role, which is the whole of
+-- the database half of deactivation. Until
+-- sql/migrations/041_tighten_staff_permissions.sql (041_rollback.sql to
+-- undo) profiles.is_active was enforced only in web/src/proxy.js and the
+-- login route, so the session a staff member already held kept working
+-- against PostgREST after the owner deactivated them. With no role, the five
+-- write RPCs stop at the null-role guard they already had, every policy that
+-- reads this function denies, and so do the owner_* functions. The app half
+-- is api/settings/toggle-user, which bans the auth user so the refresh token
+-- stops working too.
 create or replace function current_user_role()
 returns user_role
 language sql
@@ -127,7 +156,7 @@ security definer
 set search_path = public
 stable
 as $$
-  select role from profiles where id = auth.uid();
+  select role from profiles where id = auth.uid() and is_active;
 $$;
 
 -- ---------- item catalog ----------
@@ -429,9 +458,16 @@ alter table login_lockouts     enable row level security;
 create policy "profiles_select" on profiles for select
   using ((select auth.uid()) = id or (select current_user_role()) = 'owner');
 
--- products: any signed-in user can read; only owners can write.
+-- products: any signed-in user with an ACTIVE profile can read; only owners
+-- can write. The four select policies below read current_user_role() rather
+-- than auth.role(): auth.role() reads the JWT's role claim, which a
+-- deactivated account's unexpired access token still carries, so these four
+-- tables stayed readable to a session issued before the deactivation. A role
+-- is NULL for a deactivated account and for a caller with no profile row,
+-- and NULL denies. Same answer as before for every active account, both
+-- roles. See sql/migrations/041_tighten_staff_permissions.sql.
 create policy "products_select" on products for select
-  using ((select auth.role()) = 'authenticated');
+  using ((select current_user_role()) is not null);
 create policy "products_write" on products for all
   using ((select current_user_role()) = 'owner')
   with check ((select current_user_role()) = 'owner');
@@ -451,12 +487,12 @@ create policy "products_write" on products for all
 -- stock_movements is read by both roles but inserted only by the owner -
 -- staff sales reach it through security-definer functions instead.
 create policy "sales_select" on sales for select
-  using ((select auth.role()) = 'authenticated');
+  using ((select current_user_role()) is not null);
 create policy "sales_owner_write" on sales for update
   using ((select current_user_role()) = 'owner');
 
 create policy "sale_items_select" on sale_items for select
-  using ((select auth.role()) = 'authenticated');
+  using ((select current_user_role()) is not null);
 
 create policy "stock_movements_select" on stock_movements for select
   using ((select current_user_role()) = 'owner');
@@ -474,7 +510,7 @@ create policy "stock_movements_owner_write" on stock_movements for update
 -- can update (voiding a service record), and nobody inserts directly;
 -- record_service (013) is the only writer. Same reasoning as 040 above.
 create policy "services_select" on services for select
-  using ((select auth.role()) = 'authenticated');
+  using ((select current_user_role()) is not null);
 create policy "services_owner_write" on services for update
   using ((select current_user_role()) = 'owner');
 
@@ -1105,15 +1141,58 @@ revoke execute on function record_stock_movements(jsonb, text, text) from public
 revoke execute on function record_stock_movements(jsonb, text, text) from anon;
 grant execute on function record_stock_movements(jsonb, text, text) to authenticated, service_role;
 
--- Read-only, no security definer needed: authenticated already has SELECT
--- on sale_items/sales/products via the RLS policies above, and the
--- forecasting service calls this with the service_role key, which
--- bypasses RLS entirely regardless.
+-- Demand history is owner-only, like cost - staff have no analytics screen
+-- at all, and these two return the sales history per SKU. The check is a
+-- STATEMENT in front of the query rather than a plpgsql guard: a
+-- `language sql` body may hold several statements, every one runs, and the
+-- last one is the result, so the queries below are untouched. Converting
+-- them to plpgsql would have meant casting sku (the migration 036 failure)
+-- and would have made `group by year, month` - their own output columns -
+-- ambiguous with the OUT variables of the same name, which does not error:
+-- it groups by a null constant. See
+-- sql/migrations/041_tighten_staff_permissions.sql, and 041_rollback.sql.
+--
+-- `is distinct from`, not `<>`: current_user_role() is NULL for a caller
+-- with no profile row and for a deactivated one, and `NULL <> 'owner'` is
+-- NULL, which a plpgsql IF skips - the guard would fail open on exactly the
+-- caller it exists to stop. Same rule as the owner_* functions.
+--
+-- current_user, not auth.role(): PostgREST switches the Postgres role on
+-- every request from the JWT's role claim, so the forecast service and the
+-- seed/stats scripts arrive as `service_role` and both humans arrive as
+-- `authenticated`. postgres and supabase_admin are the SQL editor and the
+-- platform's own jobs, which can read these tables directly anyway.
+create or replace function require_demand_access()
+returns boolean
+language plpgsql
+stable
+set search_path = public
+as $$
+begin
+  if current_user not in ('service_role', 'postgres', 'supabase_admin')
+     and current_user_role() is distinct from 'owner' then
+    raise exception 'Owner access only.';
+  end if;
+  return true;
+end;
+$$;
+
+revoke execute on function require_demand_access() from public;
+revoke execute on function require_demand_access() from anon;
+grant execute on function require_demand_access() to authenticated, service_role;
+
+-- No security definer: the owner already has SELECT on the non-cost columns
+-- of sale_items/sales/products through the policies above, and the
+-- forecasting service calls this with the service_role key, which bypasses
+-- RLS entirely regardless. The guard above is what decides who gets an
+-- answer.
 create or replace function monthly_demand(p_sku text)
 returns table(year int, month int, units numeric)
 language sql
 stable
 as $$
+  select require_demand_access();
+
   select
     extract(year from (s.sale_ts at time zone 'Asia/Manila'))::int as year,
     extract(month from (s.sale_ts at time zone 'Asia/Manila'))::int as month,
@@ -1131,12 +1210,15 @@ revoke execute on function monthly_demand(text) from anon;
 grant execute on function monthly_demand(text) to authenticated, service_role;
 
 -- Same idea as monthly_demand(), but for every SKU in one query - used by
--- Decision Support, which otherwise needed one round trip per product.
+-- Decision Support, with the OWNER's session, which otherwise needed one
+-- round trip per product. Same guard, same reason.
 create or replace function monthly_demand_all()
 returns table(sku text, year int, month int, units numeric)
 language sql
 stable
 as $$
+  select require_demand_access();
+
   select
     p.sku,
     extract(year from (s.sale_ts at time zone 'Asia/Manila'))::int as year,
@@ -1841,9 +1923,15 @@ grant execute on function owner_stockin_by_supplier(text) to authenticated, serv
 --  See sql/migrations/034_lock_cost_columns.sql, and 034_rollback.sql.
 -- =====================================================================
 
+-- supplier is in this list's shape but not in the list: it is owner-only
+-- from sql/migrations/041_tighten_staff_permissions.sql (041_rollback.sql to
+-- undo), for the same reason as cost and through the same owner path -
+-- owner_product_catalog() returns it, and the Stock-In screen and the
+-- per-product ledger read it from there. Only SELECT is revoked, so
+-- api/products/save and set_product_supplier() still write the column.
 revoke select on products from authenticated;
 grant select (
-  product_id, sku, name, category, brand, vehicle_compat, supplier,
+  product_id, sku, name, category, brand, vehicle_compat,
   unit_price, reorder_point, stock_on_hand, is_active, source_type,
   created_at, updated_at
 ) on products to authenticated;

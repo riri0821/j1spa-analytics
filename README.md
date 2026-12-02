@@ -330,7 +330,8 @@ to run against a live database with real data, and are kept in sync with
 Each file's header comment says what it depends on, if anything; apply unapplied ones
 in number order via the Supabase SQL Editor.
 
-Every migration through `032_fix_batch_2.sql` has been applied to the live database.
+Every migration through `041_tighten_staff_permissions.sql` has been applied to the
+live database.
 See [Creating accounts](#creating-accounts) for the manual owner promotion and the
 Auth setting that goes with `030_fix_profiles_role_escalation.sql`.
 
@@ -371,6 +372,28 @@ read of `stock_movements` hit the statement timeout at ~8.2 s rather than
 returning empty, because the policy ran a `profiles` lookup for each of 279,362
 rows; the owner paid the same per-row cost on the stock ledger and Decision
 Support. `037_rollback.sql` puts the direct calls back.
+
+`041_tighten_staff_permissions.sql` is **applied** (confirmed live on 3 Dec 2026),
+and like 034 it was ordered around a deploy: the web changes went to Vercel first,
+then the migration. It closes four permission holes, in one transaction.
+
+| | |
+| --- | --- |
+| `products.supplier` | Still granted to `authenticated` by 034's final grant, and filled with the real supplier names by 039 - so any staff session could read every supplier the shop buys from, while the script and this file said they could not. Revoked, and served to the owner through `owner_product_catalog()`, exactly as 034 served cost. The Stock-In screen takes it as a `product_id -> supplier` map and the per-product ledger looks up the one SKU it shows; `stock_movements.supplier` keeps its grant, since that table is already owner-only at the row level. |
+| `monthly_demand`, `monthly_demand_all` | Executable by staff with no check inside, which handed out the per-SKU sales history to any staff session. Owner-or-`service_role` now. The check is `require_demand_access()` called as a STATEMENT in front of each query, not a plpgsql guard: a `language sql` body may hold several statements, every one runs and the last is the result, so the queries themselves are untouched. A plpgsql `return query` would have needed a cast on `sku` (the 036 failure) and would have made `group by year, month` ambiguous with the OUT columns of the same name - which does not error, it groups by a null constant and returns the all-time total per SKU. |
+| Deactivated accounts | `profiles.is_active` was enforced only in `proxy.js` and the login route, so a session issued before the owner deactivated the account kept working against PostgREST - `confirm_sale`, `record_service`, every read. `current_user_role()` now returns NULL for an inactive profile, so the five write RPCs stop at the null-role guard they already had, and `products`/`sales`/`sale_items`/`services` ask for a role instead of just a signed-in JWT. The app half is in `api/settings/toggle-user`, which bans the auth user as well as flipping the flag, so the refresh token stops working; `api/auth/login` turns that ban into the existing "deactivated" message rather than a wrong-password one, and does not count it against the lockout. |
+| Username collisions | `handle_new_user()` fell back to the email's local part for `profiles.username`, which is unique, so adding `juan@b.com` after `juan@a.com` failed the whole sign-up. The fallback now appends the first 8 hex digits of the new auth user's id on collision. No existing username changes - the trigger runs on insert only. |
+
+Run the read-only PRE-CHECK at the top of the file before applying it: the owner's
+profile must be `is_active = true`, or the `current_user_role()` change would take
+the system away from the owner, Settings included. `041_rollback.sql` restores 034's
+grant, 032's two function bodies, the previous `current_user_role()`, the four select
+policies and 030's `handle_new_user()`. It does not lift any ban already placed on a
+deactivated account - the flag and the ban are meant to agree.
+
+Confirm with `node scripts/check-staff-access.mjs --expect=after`, which gained a
+group for supplier and demand and one for a session signed in before its account was
+deactivated: 77 passed, 0 failed when 041 went live.
 
 Multi-table writes (`confirm_sale`, `edit_sale`, `undo_sale`, `record_stock_movements`,
 `record_service`, `undo_service`) are Postgres RPC functions: `security definer`,
